@@ -1,7 +1,7 @@
 # Dotty v1: Design Spec
 
 > Phase: **DESIGN**. This document is the source of truth for Build. It contains no production code. Type and table sketches are contracts, not implementations.
-> Status: **Draft, awaiting approval** · 2026-11-30
+> Status: **Draft, open questions resolved (D21–D22), awaiting Build go-ahead** · 2026-11-30
 
 ---
 
@@ -31,6 +31,8 @@ Build is held to these decisions. A change needs a new row; never edit an old on
 | D18 | Scheduled runs use Supabase Cron → a run-dispatch route. A morning recap ("while you slept") summarises runs since the user's last active time. | Uses the stack already chosen. No extra job runner in v1. |
 | D19 | GitHub actions use Dotty's **own GitHub App**, not a Composio toolkit. PR merge is approval-gated (D7). | Fine-grained repo permissions and a clean audit trail. |
 | D20 | Model access through **AI Gateway** with a single env `AI_GATEWAY_API_KEY`. Model ids live in one `lib/ai/models.ts` map. | Lets us swap models or providers in one place. The key is provided by the user. |
+| D21 | **Lead replacement demotes, never deletes.** Saving a bot as Lead on a floor that already has one turns the old Lead into a Worker on the same floor, in the same transaction. Confirms §3.3 and D5 (fixed lobby + head floor). | Reversible, and no work or chat history is lost. Confirmed by the user. |
+| D22 | **Office opening floor is a setting** (refines D10). `Open office at`: **Ground floor** (default, D10 behaviour) or **Last floor I viewed**. The last floor is saved per workspace when the elevator settles (debounced 1s). If that floor was deleted, the office falls back to the ground floor. | Keeps the calm default while letting heavy users return to where they work. Confirmed by the user as a v1 feature. |
 
 **Note on originality.** The two referenced repos were read for orientation only. Its README says the reference app is free for personal use and needs a licence for commercial use. This spec, its names and its structure are written fresh. Do not copy code from it.
 
@@ -64,7 +66,7 @@ Steps 1–5 are fully specified here. Step 6 is specified at the contract level 
    ?floor=<id>          elevator targeted at floor
 /w/[slug]/inbox         Waiting on me (approvals, questions, access requests)
 /w/[slug]/recaps        "While you slept" history
-/w/[slug]/settings      workspace · connected apps (Composio) · Telegram · GitHub · billing caps
+/w/[slug]/settings      workspace (incl. "Open office at", D22) · connected apps (Composio) · Telegram · GitHub · billing caps
 ```
 
 Office page regions:
@@ -101,7 +103,7 @@ Delete: dialog → if bots>0 → choose "Move bots to <floor>" | "Delete bots" �
   if Lead && floor already has Lead → inline warning "Replaces <Name> as Lead (becomes Worker)"
   → zod → upsertBot → TX: demote existing lead (if any) → write bot
 ```
-Replaced Leads are **demoted to Worker**, not deleted. That is reversible, which is safer than the literal "replaces it". Confirm in review.
+Replaced Leads are **demoted to Worker**, not deleted (D21, confirmed).
 
 ### 3.4 Chat
 ```
@@ -245,7 +247,7 @@ Not connected →  [Connect Slack]
 
 **Jump from list.** Glide straight to the target. If it is more than 6 floors away, fade-cross through the gap (150ms dip) instead of a long scroll. A long glide past 20 floors feels slow.
 
-**Opening floor.** Keep D10: always open at the bottom. Optional later: a per-user "remember last floor" setting. It is not in v1.
+**Opening floor (D22).** Default is the bottom (garden + lobby, D10). In Settings, "Open office at → Last floor I viewed" makes the office reopen on `workspaces.last_floor_id`. The value is written when a glide settles (1s debounce, so riding past floors doesn't write), never on every frame. A `?floor=` deep link always wins over the setting. A deleted floor falls back to the ground floor (`on delete set null`).
 
 **Render tiers (D11).** `full` = window ±1 floor (about 6 floors max). Everything else uses `slab` = one instanced box with the floor tint and a label sprite. Bots on slab floors are not mounted. This bounds draw calls to roughly 6 × (desks + avatars) whatever the floor count.
 
@@ -314,7 +316,10 @@ Every table has `workspace_id` and RLS `workspace_id in (select id from workspac
 ### 9.1 Core tables
 ```
 workspaces(id uuid pk, owner_id uuid → auth.users, name text, slug text unique, icon text,
-           timezone text default 'UTC', last_seen_at timestamptz, created_at)
+           timezone text default 'UTC', last_seen_at timestamptz,
+           office_open_at text not null default 'ground' check in ('ground','last'),   -- D22
+           last_floor_id uuid null → departments on delete set null,                    -- D22
+           created_at)
 
 departments(id uuid pk, workspace_id fk, name text, kind text check in ('head','lobby','team'),
             tint text, icon text, description text, position int,
@@ -399,6 +404,8 @@ Mutations are **Next.js server actions** (typed and zod-validated). Streaming an
 | `upsertBot` | `BotSchema` | lead-replace handled in a TX |
 | `deleteBot` | `{id}` | DB rejects the Head |
 | `newChat` | `{botId}` | inserts divider |
+| `updateWorkspaceSettings` | `{name?, icon?, timezone?, officeOpenAt?: 'ground'\|'last'}` | D22 |
+| `saveLastFloor` | `{departmentId: uuid}` | debounced from client; no-op unless `office_open_at='last'` |
 | `answerQuestion` | `{inboxItemId, text 1–4000}` | must be `kind='question' & open` |
 | `decideApproval` | `{inboxItemId, decision:'approve'\|'reject', editedPayload?}` | |
 | `decideAccess` | `{inboxItemId, decision:'grant'\|'handoff'\|'dismiss', toBotId?}` | **the only writer** of `app_keys` outside the bot dialog |
@@ -525,7 +532,7 @@ docs/plans/dotty-v1.md
 |---|---|---|
 | `'*'` gives Leads and Workers every connected app by default | Over-broad access | Write tools are still approval-gated. The dialog shows exactly which apps "All" currently means. |
 | Disconnected app left in `app_keys` | Stale config | `appToolsFor` intersects with connected, and the dialog shows a "disconnected" badge. Nothing breaks. |
-| Lead replace semantics | User expected deletion? | Demote to Worker (reversible). Confirm at approval. |
+| Lead replace semantics | Resolved | Demote to Worker (D21). |
 | Long-running waits (questions, approvals) on serverless | Timeouts | Runs persist state and end on wait. The decide action re-dispatches the run (resume = new invocation from DB state). |
 | Elevator scroll on trackpads | Skipping floors | Gesture accumulator + lock (§6.3). |
 | Divider context grows unbounded | Token cost | Token budget trim now, rolling summary later. |
@@ -558,7 +565,9 @@ docs/plans/dotty-v1.md
 - [ ] The Apps field lists only connected Composio toolkits plus "All connected apps". Choosing All stores `{*}`.
 
 **Office**
-- [ ] Opens at the garden + lobby. Shows about 4 floors plus a peek. ▲/▼ and scroll move exactly one floor per gesture with a smooth glide.
+- [ ] By default, opens at the garden + lobby. With "Open office at → Last floor I viewed", reopening lands on the last settled floor. A deleted last floor falls back to the ground floor, and `?floor=` overrides both (D22).
+- [ ] Riding past floors does not write; only a settled floor is saved.
+- [ ] Shows about 4 floors plus a peek. ▲/▼ and scroll move exactly one floor per gesture with a smooth glide.
 - [ ] Edge hints show the correct "N more above/below" counts. Clicking a floor in the team list glides to it.
 - [ ] With 20 floors, only visible ±1 floors mount desks and avatars. The others are slabs.
 
